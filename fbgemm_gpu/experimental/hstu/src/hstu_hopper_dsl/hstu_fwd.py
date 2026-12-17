@@ -44,6 +44,7 @@ class HSTUAttentionForwardSm90:
         kBlockM: int = 128,
         kBlockN: int = 128,
         page_size: int = 64,
+        page_tile_step: int = 1,
     ):
         self.head_dim = head_dim
         self.head_dim_padded = head_dim
@@ -58,6 +59,7 @@ class HSTUAttentionForwardSm90:
         self.kBlockM = kBlockM
         self.kBlockN = kBlockN
         self.page_size = page_size
+        self.page_tile_step = page_tile_step
         self.tiles_per_page = 1 if self.kBlockN == 0 else self.page_size // self.kBlockN
         self.qk_acc_dtype = Float32
         self.pv_acc_dtype = Float32
@@ -485,7 +487,7 @@ class HSTUAttentionForwardSm90:
                         pipeline_v.producer_acquire(v_producer_state)
                         if const_expr(self.is_paged):
                             if n_block < n_block_hist:
-                                src_idx = page_ids[seqlen.page_ind + n_block]
+                                src_idx = page_ids[seqlen.page_ind + n_block] * self.page_tile_step
                                 cute.copy(
                                     tma_atom_K, tKgK[None, src_idx],
                                     tKsK[None, kv_producer_state.index],

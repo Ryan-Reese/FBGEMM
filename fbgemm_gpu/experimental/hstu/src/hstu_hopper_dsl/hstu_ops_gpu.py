@@ -107,8 +107,8 @@ def _cached_like(cache: dict, shape, dtype, device) -> torch.Tensor:
 
 def _paged_kv_planes(
     paged_kv: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """K/V as (pages * page_size, heads, dim) for TMA. Reuse plane buffers."""
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Return flat K/V views and the physical TMA tile step between pages."""
     n_pages, _, page_size, n_heads, head_dim = paged_kv.shape
     k_view = paged_kv.select(1, 0)
     v_view = paged_kv.select(1, 1)
@@ -116,7 +116,21 @@ def _paged_kv_planes(
         return (
             k_view.reshape(-1, n_heads, head_dim),
             v_view.reshape(-1, n_heads, head_dim),
+            1,
         )
+    # The Hopper paged path uses one TMA tile per page. In a packed
+    # [page, K/V, token, head, dim] table the K and V tiles alternate.
+    # Offset the V base by one tile and skip every other tile for both.
+    # Keep the original packing path for strided or misaligned tables
+    # and when the doubled token coordinate would exceed signed int32.
+    if (
+        paged_kv.is_contiguous()
+        and paged_kv.data_ptr() % 16 == 0
+        and 2 * n_pages * page_size < 2**31
+    ):
+        flat = paged_kv.view(-1, n_heads, head_dim)
+        return flat[:-page_size], flat[page_size:], 2
+
     plane = (n_pages, page_size, n_heads, head_dim)
     cache = hstu_varlen_fwd_90_dsl._paged_plane_cache
     buf = cache.get(plane)
@@ -133,7 +147,7 @@ def _paged_kv_planes(
         cache[plane] = buf
     buf[0].copy_(k_view)
     buf[1].copy_(v_view)
-    return buf[0].view(-1, n_heads, head_dim), buf[1].view(-1, n_heads, head_dim)
+    return buf[0].view(-1, n_heads, head_dim), buf[1].view(-1, n_heads, head_dim), 1
 
 
 def _reduce_split_o(o_work: torch.Tensor, out: torch.Tensor) -> None:
@@ -213,6 +227,7 @@ def hstu_varlen_fwd_90_dsl(
     func_num = func.shape[-2] if func is not None else 0
     is_paged = paged_kv is not None
     page_size = 0
+    page_tile_step = 1
     if is_paged:
         assert is_causal, "Paged KV is True, but causal mask is False, this is not supported."
         assert (not is_local) and (not is_context), "Paged KV is True, but local/context mask is True, this is not supported."
@@ -224,7 +239,7 @@ def hstu_varlen_fwd_90_dsl(
         assert page_size in (32, 64), "Only support page_size 32 and 64"
         kBlockN = page_size
         with torch.cuda.nvtx.range("hstu_paged_kv_planes"):
-            paged_k, paged_v = _paged_kv_planes(paged_kv)
+            paged_k, paged_v, page_tile_step = _paged_kv_planes(paged_kv)
         paged_k = _ensure_tma_aligned(paged_k)
         paged_v = _ensure_tma_aligned(paged_v)
     else:
@@ -263,6 +278,7 @@ def hstu_varlen_fwd_90_dsl(
         is_arbitrary,
         func_num,
         is_paged,
+        page_tile_step,
         kv_split,
     )
 
@@ -293,6 +309,7 @@ def hstu_varlen_fwd_90_dsl(
             kBlockM=kBlockM,
             kBlockN=kBlockN,
             page_size=page_size,
+            page_tile_step=page_tile_step,
         )
         hstu_varlen_fwd_90_dsl.compile_cache[compile_key] = cute.compile(
             hstu_fwd_sm90,
